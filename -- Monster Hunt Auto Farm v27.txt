@@ -1363,4 +1363,1346 @@ end
 
 local function shotClear(from, to, rp)
     if not rayClear(from, to, rp) then return false end
-    local w = num... (48 KB left)
+    local w = num("shotw")
+    if w > 0 then
+        local dir = to - from
+        local side = Vector3.new(-dir.Z, 0, dir.X)
+        if side.Magnitude > 0.01 then
+            side = side.Unit * w
+            if not rayClear(from + side, to + side, rp) then return false end
+            if not rayClear(from - side, to - side, rp) then return false end
+        end
+    end
+    return true
+end
+
+local function hasClearShot(root, p)
+    if not LOS_ON then return true end
+    local now = os.clock()
+    if losChk.m == p and now - losChk.t < 0.2 then return losChk.ok end
+    local ok = shotClear(root.Position, p.Position, rayParams())
+    losChk.t, losChk.ok, losChk.m = now, ok, p
+    return ok
+end
+
+local function findShotSpot(root, p)
+    local rp = rayParams()
+    local tpos = p.Position
+    local kmin, kmax = num("kmin"), num("kmax")
+    local radii = { (kmin + kmax) / 2 }
+    if kmax - kmin >= 8 then
+        table.insert(radii, kmin + 3)
+        table.insert(radii, kmax - 3)
+    end
+    local c = scan()
+    local best, bestD
+    for _, r in ipairs(radii) do
+        for i = 0, 15 do
+            local a = i * (math.pi / 8)
+            local x, z = tpos.X + math.cos(a) * r, tpos.Z + math.sin(a) * r
+            if not inForbidden(Vector3.new(x, 0, z), 6) then
+                local g = workspace:Raycast(Vector3.new(x, root.Position.Y + 15, z), Vector3.new(0, -60, 0), rp)
+                if g and blocksShot(g.Instance) then
+                    local pos = g.Position + Vector3.new(0, 3, 0)
+                    local safe = math.abs(pos.Y - root.Position.Y) < 25
+                    if safe and AVOID_ON then
+                        for _, av in ipairs(c.avoid) do
+                            if av.p.Parent and (av.p.Position - pos).Magnitude < num("avoid") then
+                                safe = false
+                                break
+                            end
+                        end
+                    end
+                    if safe and shotClear(pos, tpos, rp) then
+                        local d = flatDist(pos, root.Position)
+                        if not bestD or d < bestD then best, bestD = pos, d end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+----------------------------------------------------------------
+-- PEMILIHAN TARGET (HANYA 1)
+----------------------------------------------------------------
+local function mobAlive(m)
+    if not (m and m.Parent) then return false end
+    local h = m:FindFirstChildOfClass("Humanoid")
+    return not h or h.Health > 0
+end
+
+-- v41: state histeresis (masa tenggang target, jeda sebelum patroli, mode mendekat)
+local hys = { badT = nil, seenT = -1e9, appr = false }
+
+-- soft = true untuk target yang SEDANG dikejar: batas dilonggarkan agar tidak bolak-balik di tepi
+local function mobBlocked(m, p, root, soft)
+    local t = ignored[m]
+    if t and t > os.clock() then return true end
+    if inForbidden(p.Position, soft and 3 or 8) then return true end
+    if not ZONE.inside(p.Position, soft and 10 or 0) then return true end -- v36: di luar jangkauan titik pusat 1 & 2
+    if p.Position.Y > num("maxy") + (soft and 6 or 0) then return true end
+    return p.Position.Y - root.Position.Y > num("tall") + (soft and 5 or 0)
+end
+
+local BLOCK_PENALTY = 60
+local function candList(root)
+    local c = scan()
+    local list = {}
+    local rangeMax = num("range")
+    for _, e in ipairs(c.hounds) do
+        if e.p.Parent and mobAlive(e.m) and not mobBlocked(e.m, e.p, root) then
+            local d = (e.p.Position - root.Position).Magnitude
+            if d < rangeMax then
+                local safe = true
+                for _, a in ipairs(c.avoid) do
+                    if a.p.Parent and (a.p.Position - e.p.Position).Magnitude < num("avoid") then
+                        safe = false
+                        break
+                    end
+                end
+                if safe then table.insert(list, { m = e.m, p = e.p, d = d, score = d }) end
+            end
+        end
+    end
+    table.sort(list, function(x, y) return x.d < y.d end)
+
+    if LOS_ON then
+        local rp = rayParams()
+        local kmax = num("kmax")
+        local checked = 0
+        for _, e in ipairs(list) do
+            if checked >= 6 then break end
+            if e.d <= kmax + 5 then
+                checked += 1
+                e.clear = shotClear(root.Position, e.p.Position, rp)
+                if not e.clear then e.score = e.d + BLOCK_PENALTY end
+            end
+        end
+        table.sort(list, function(x, y) return x.score < y.score end)
+    end
+    return list
+end
+
+local function setHighlight(m)
+    if hl and hl.Adornee == m then return end
+    if hl then pcall(function() hl:Destroy() end) hl = nil end
+    if m and gui then
+        pcall(function()
+            hl = Instance.new("Highlight")
+            hl.Adornee = m
+            hl.FillColor = Color3.fromRGB(255, 0, 0)
+            hl.OutlineColor = Color3.fromRGB(255, 70, 70)
+            hl.FillTransparency = 0.45
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Parent = gui
+        end)
+    end
+end
+
+local function ignoreMob(m, secs)
+    if not m then return end
+    ignored[m] = os.clock() + (secs or 25)
+    if curTarget == m then curTarget = nil end
+    losSpot, losBlockedT = nil, nil
+    setHighlight(nil)
+end
+
+local function pickTarget(root)
+    local now = os.clock()
+    for m, t in pairs(ignored) do
+        if t <= now or not m.Parent then ignored[m] = nil end
+    end
+    if curTarget then
+        local p = mobAlive(curTarget) and mobPart(curTarget)
+        local keep = false
+        if p then
+            local ig = ignored[curTarget]
+            if ig and ig > now then
+                keep = false -- sengaja diabaikan: lepas seketika
+            elseif not mobBlocked(curTarget, p, root, true) then
+                hys.badT = nil
+                keep = true
+            else
+                -- masa tenggang: lepas hanya bila terus-menerus bermasalah > 1.5 dtk
+                hys.badT = hys.badT or now
+                keep = now - hys.badT < 1.5
+            end
+        end
+        if keep then
+            if LOS_ON and losBlockedT and now - losBlockedT > 2.5 then
+                local alt
+                for _, e in ipairs(candList(root)) do
+                    if e.m ~= curTarget and e.clear then alt = e.m break end
+                end
+                if alt then
+                    ignoreMob(curTarget, 10)
+                else
+                    return curTarget
+                end
+            else
+                return curTarget
+            end
+        else
+            curTarget = nil
+            hys.badT = nil
+            setHighlight(nil)
+        end
+    end
+    local list = candList(root)
+    if list[1] then
+        curTarget = list[1].m
+        hys.badT, hys.appr = nil, false
+        castFails, approachT, lastEHp = 0, nil, nil
+        losSpot, losBlockedT = nil, nil
+        setHighlight(curTarget)
+    end
+    return curTarget
+end
+
+local function threatened(root)
+    if not AVOID_ON then return nil end
+    local a, d = nearest(scan().avoid, root.Position)
+    if a and d < num("avoid") then return a end
+end
+
+local function champNear(pt)
+    if not AVOID_ON then return false end
+    for _, a in ipairs(scan().avoid) do
+        if a.p.Parent and flatDist(a.p.Position, pt) < num("avoid") then return true end
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- KAMERA
+----------------------------------------------------------------
+RunService:BindToRenderStep("PHCamLock", Enum.RenderPriority.Camera.Value + 1, function()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    if running and not recovering then
+        if aimPart and aimPart.Parent then
+            cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimPart.Position)
+            camLook = flatUnit(cam.CFrame.LookVector)
+            return
+        end
+        if camFocus and camFocus.Parent then
+            cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, camFocus.Position), 0.3)
+            camLook = flatUnit(cam.CFrame.LookVector)
+            return
+        end
+    end
+    if running and faceDir and os.clock() - faceT < 0.3 then
+        local tgt = flatUnit(faceDir)
+        if tgt then
+            local lv = cam.CFrame.LookVector
+            camLook = camLook or flatUnit(lv) or tgt
+            local nl = camLook:Lerp(tgt, 0.2)
+            camLook = nl.Magnitude > 0.05 and nl.Unit or tgt
+            local y = lv.Y
+            local hor = math.sqrt(math.max(0, 1 - y * y))
+            local pos = cam.CFrame.Position
+            cam.CFrame = CFrame.lookAt(pos, pos + camLook * hor + Vector3.new(0, y, 0))
+            return
+        end
+    end
+    camLook = nil
+end)
+
+----------------------------------------------------------------
+-- NAVIGASI
+----------------------------------------------------------------
+local function rotY(v, deg)
+    local r = math.rad(deg)
+    local c, s = math.cos(r), math.sin(r)
+    return Vector3.new(v.X * c - v.Z * s, 0, v.X * s + v.Z * c)
+end
+
+local function solid(inst)
+    return inst:IsA("Terrain") or inst.CanCollide
+end
+
+local function blocked(root, dir, rp)
+    local dist = num("wall")
+    for _, h in ipairs({ 0, -1.5 }) do
+        local origin = root.Position + Vector3.new(0, h, 0)
+        local res = workspace:Raycast(origin, dir * dist, rp)
+        local n = 0
+        while res and not solid(res.Instance) and n < 4 do
+            local f = rp.FilterDescendantsInstances
+            table.insert(f, res.Instance)
+            rp.FilterDescendantsInstances = f
+            res = workspace:Raycast(origin, dir * dist, rp)
+            n += 1
+        end
+        if res and solid(res.Instance) then return true end
+    end
+    return false
+end
+
+local function navDir(root, desired)
+    local now = os.clock()
+    local rp = rayParams()
+    local commit = math.max(num("turn"), 1.2)
+
+    if now < detour.untilT then
+        local d = rotY(desired, detour.ang)
+        if not blocked(root, d, rp) then return d, true end
+        detour.untilT = 0
+    end
+    if not blocked(root, desired, rp) then return desired, false end
+
+    local sb = sideBias
+    for _, a in ipairs({ 45 * sb, -45 * sb, 90 * sb, -90 * sb, 135 * sb, -135 * sb, 180 }) do
+        local d = rotY(desired, a)
+        if not blocked(root, d, rp) then
+            detour.ang = a
+            detour.untilT = now + commit
+            return d, true
+        end
+    end
+    detour.ang, detour.untilT = 180, now + commit
+    return rotY(desired, 180), true
+end
+
+local function checkStuck(root, hum)
+    local now = os.clock()
+    local flatPos = Vector3.new(root.Position.X, 0, root.Position.Z)
+    if not lastPos then
+        lastPos, lastPosT = flatPos, now
+    elseif now - lastPosT >= 0.5 then
+        if (flatPos - lastPos).Magnitude < 0.7 then
+            stuckCount += 1
+            if stuckCount % 2 == 0 then sideBias = -sideBias end
+            detour.ang = 90 * sideBias
+            detour.untilT = now + math.max(num("turn"), 1.2)
+            jumpUntil = now + 1.0
+        end
+        lastPos, lastPosT = flatPos, now
+    end
+    if hum and now < jumpUntil then hum.Jump = true end
+end
+
+local function resetNav()
+    stuckCount, jumpUntil = 0, 0
+    progD, backoffUntil = nil, 0
+    pathState.wps = nil
+    lastPos = nil
+    detour.untilT = 0
+    resetRoute()
+    lastVia = nil
+end
+
+local function computePath(root, target)
+    lastPathT = os.clock()
+    local ok, path = pcall(function()
+        local p = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+        p:ComputeAsync(root.Position, target)
+        return p
+    end)
+    if ok and path and path.Status == Enum.PathStatus.Success then
+        pathState.wps = path:GetWaypoints()
+        pathState.idx = 2
+        pathState.untilT = os.clock() + 8
+        return true
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- GERAK
+----------------------------------------------------------------
+local function steer(dir, noFace)
+    if not noFace then setFace(dir) end
+    local cf = workspace.CurrentCamera.CFrame
+    local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+    local right = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+    look = look.Magnitude > 0 and look.Unit or Vector3.new(0, 0, -1)
+    right = right.Magnitude > 0 and right.Unit or Vector3.new(1, 0, 0)
+    local f, r = dir:Dot(look), dir:Dot(right)
+    local function axis(key, v)
+        local on = held[key]
+        setKey(key, (on and v > 0.18) or (not on and v > 0.4))
+    end
+    axis(Enum.KeyCode.W, f)
+    axis(Enum.KeyCode.S, -f)
+    axis(Enum.KeyCode.D, r)
+    axis(Enum.KeyCode.A, -r)
+end
+
+local function drive(hum, root, d, noFace)
+    lastDriveDir = d
+    moveIntentT = os.clock()
+    if mode == 3 then
+        if not noFace then setFace(d) end
+        hum:MoveTo(root.Position + d * 12)
+    else
+        steer(d, noFace)
+    end
+end
+
+local function moveDir(hum, root, dir, noFace)
+    checkStuck(root, hum)
+    local d = navDir(root, dir)
+    d = applyZone(root, d)
+    drive(hum, root, d, noFace)
+end
+
+local function moveAway(hum, root, fromPos, noFace)
+    local away = Vector3.new(root.Position.X - fromPos.X, 0, root.Position.Z - fromPos.Z)
+    away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
+    moveDir(hum, root, away, noFace)
+end
+
+-- satu langkah menuju tujuan; bila garis lurus menembus area larangan, lewat rute memutar (v34)
+local function stepToward(hum, root, finalTarget, noFace)
+    local target = routeVia(root.Position, finalTarget)
+    if not lastVia or (lastVia - target).Magnitude > 1 then
+        -- waypoint berganti: reset pengukur kemajuan & pathfinding lama
+        progD = nil
+        pathState.wps = nil
+        lastVia = target
+    end
+
+    local diff = target - root.Position
+    local flat = Vector3.new(diff.X, 0, diff.Z)
+    if flat.Magnitude < 0.01 then return false end
+    local now = os.clock()
+
+    checkStuck(root, hum)
+
+    local dNow = flat.Magnitude
+    if not progD or now - progT >= 1.5 then
+        if progD and progD - dNow < 3 and not threatened(root) then
+            stuckCount += 1
+            jumpUntil = now + 1.0
+            detour.untilT = 0
+            if stuckCount % 2 == 0 then sideBias = -sideBias end
+            local pathOk = false
+            if now - lastPathT > 2 then pathOk = computePath(root, target) end
+            if not pathOk and stuckCount >= 3 then
+                backoffUntil = now + 0.7
+            end
+        end
+        progD, progT = dNow, now
+    end
+
+    if now < backoffUntil then
+        local bd = applyZone(root, rotY(-flat.Unit, 50 * sideBias))
+        hum.Jump = true
+        drive(hum, root, bd, true)
+        return true
+    end
+
+    local dir, turning
+    if pathState.wps and now < pathState.untilT then
+        local wp = pathState.wps[pathState.idx]
+        while wp and flatDist(wp.Position, root.Position) < 4 do
+            pathState.idx += 1
+            wp = pathState.wps[pathState.idx]
+        end
+        if wp then
+            if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            dir = flatUnit(wp.Position - root.Position)
+            turning = true
+        else
+            pathState.wps = nil
+        end
+    else
+        pathState.wps = nil
+    end
+
+    if dir then
+        drive(hum, root, applyZone(root, dir), noFace)
+    else
+        dir = flat.Unit
+        local d, t = navDir(root, dir)
+        turning = t
+        drive(hum, root, applyZone(root, d), noFace)
+    end
+    return turning or false
+end
+
+----------------------------------------------------------------
+-- LEPAS TERSANGKUT (bertingkat)
+----------------------------------------------------------------
+local function startEscape(hum, root, now)
+    if esc.level == 0 then
+        -- v37: diagnosa (lihat Output / F9)
+        local zs = {}
+        for i, z in ipairs(FORBIDDEN) do
+            local d = flatDist(root.Position, z)
+            if d < num("ban") + 12 then zs[#zs + 1] = string.format("Z%d=%.1f", i, d) end
+        end
+        print("[MonsterHunt] DIAG status: " .. (statusLabel and statusLabel.Text or "-")
+            .. " | zona dekat: " .. (#zs > 0 and table.concat(zs, ", ") or "-")
+            .. " | via: " .. tostring(lastVia) .. " | exiting: " .. tostring(ZONE.exiting)
+            .. " | target: " .. (curTarget and curTarget.Name or "-")
+            .. " | farm: " .. tostring(patrolIdx))
+    end
+    esc.level += 1
+    esc.lastT = now
+    wdPos = nil
+    releaseMove()
+    resetNav()
+    aimPart = nil
+
+    local base = flatUnit(lastDriveDir or root.CFrame.LookVector) or Vector3.new(0, 0, -1)
+    local side = (esc.level % 2 == 0) and -1 or 1
+    local lvl = esc.level
+
+    if lvl == 1 then
+        -- v34: catat koordinat tersangkut (lihat Output / F9)
+        print(string.format("[MonsterHunt] tersangkut di %d, %d, %d (zona larangan: %s)",
+            math.floor(root.Position.X + 0.5), math.floor(root.Position.Y + 0.5),
+            math.floor(root.Position.Z + 0.5), tostring(inForbidden(root.Position, 0))))
+        esc.act, esc.dir, esc.jump = "dir", rotY(base, 90 * side), true
+        esc.untilT = now + 1.2
+        setStatus("tersangkut: geser + lompat")
+    elseif lvl == 2 then
+        esc.act, esc.dir, esc.jump = "dir", rotY(base, 180), true
+        esc.untilT = now + 1.5
+        setStatus("tersangkut: mundur + lompat")
+    elseif lvl == 3 then
+        esc.act, esc.dir, esc.jump = "dir", rotY(base, math.random(120, 240)), true
+        esc.untilT = now + 2
+        setStatus("tersangkut: arah acak")
+    elseif lvl == 4 then
+        esc.act = "path"
+        esc.target = FARM_POINTS[patrolIdx]
+        computePath(root, routeVia(root.Position, esc.target))
+        esc.untilT = now + 4
+        setStatus("tersangkut: cari jalur lain")
+    else
+        -- v39: level 5 = jalan bawah tanah ke titik aman (bila zona aman kosong)
+        if curTarget then ignoreMob(curTarget, 30) end
+        if ESC_TP and safeZoneClear() and UG.go(SAFE_POS + Vector3.new(0, 5, 0), {
+            status = "tersangkut: jalan bawah tanah ke titik aman",
+            waitClear = function() return playersNear(SAFE_POS, num("safer")) end,
+        }) then
+            esc.act, esc.untilT = "wait", now + 0.6
+            esc.level = 0
+        else
+            esc.act, esc.dir, esc.jump = "dir", rotY(base, math.random(90, 270)), true
+            esc.untilT = now + 3
+            esc.level = 2
+            setStatus("tersangkut: arah acak (lama)")
+        end
+    end
+end
+
+local function escapeStep(hum, root)
+    local now = os.clock()
+
+    if now < esc.untilT then
+        aimPart = nil
+        if esc.act == "path" then
+            if esc.target then stepToward(hum, root, esc.target, true) end
+        elseif esc.act == "dir" and esc.dir then
+            if esc.jump then hum.Jump = true end
+            drive(hum, root, applyZone(root, esc.dir), true)
+        else
+            releaseMove()
+        end
+        return true
+    end
+
+    if esc.act then
+        esc.act = nil
+        wdPos = nil
+        releaseMove()
+        resetNav()
+    end
+
+    if not ESC_ON or now - moveIntentT > 0.4 then
+        wdPos = nil
+        if now - esc.lastT > 10 then esc.level = 0 end
+        return false
+    end
+
+    local fp = Vector3.new(root.Position.X, 0, root.Position.Z)
+    if not wdPos then wdPos, wdT = fp, now return false end
+    if (fp - wdPos).Magnitude > 2.5 then wdPos, wdT = fp, now return false end
+    local escThr = recovering and 1.2 or math.max(num("esc"), 1)
+    if now - wdT < escThr then return false end
+
+    startEscape(hum, root, now)
+    return true
+end
+
+----------------------------------------------------------------
+-- SKILL: "1" sekali per karakter, lalu klik/tahan E tiap "Jeda E" detik
+----------------------------------------------------------------
+local function tapKey(key)
+    press(key, true)
+    task.wait(0.06)
+    press(key, false)
+end
+
+local function releaseFocus()
+    for _, b in pairs(boxes) do pcall(function() b:ReleaseFocus() end) end
+end
+
+local function kiteStep(mob)
+    local _, hum, root = getChar()
+    if not root then return end
+    local p = mobPart(mob)
+    if not p then return end
+    wdPos = nil
+
+    local th = threatened(root)
+    if th then
+        local tp = mobPart(th)
+        if tp then
+            moveAway(hum, root, tp.Position, true)
+            return
+        end
+    end
+
+    local d = flatDist(p.Position, root.Position)
+    if d < num("kmin") then
+        moveAway(hum, root, p.Position, true)
+    elseif d > num("kmax") then
+        stepToward(hum, root, p.Position, true)
+    else
+        releaseMove()
+    end
+end
+
+local function shotOk(mob)
+    if not LOS_ON then return true end
+    local _, _, root = getChar()
+    local p = mobPart(mob)
+    if not root or not p then return true end
+    return hasClearShot(root, p)
+end
+
+local function waitKite(mob, secs)
+    local t0 = os.clock()
+    while running and not recovering and mobAlive(mob) and os.clock() - t0 < secs do
+        kiteStep(mob)
+        task.wait(0.05)
+    end
+end
+
+local function castE(mob)
+    local p = mobPart(mob)
+    if not p then return false end
+    camFocus = nil
+    aimPart = p
+    moveMouseCenter()
+    waitKite(mob, 0.12)
+    if not running or recovering or not mobAlive(mob) then return false end
+    if not shotOk(mob) then return false end
+    moveMouseCenter()
+
+    local hold = math.clamp(num("ehold"), 0.03, 15)
+    press(Enum.KeyCode.E, true)
+    local t0 = os.clock()
+    while running and not recovering and mobAlive(mob) and os.clock() - t0 < hold do
+        kiteStep(mob)
+        task.wait(0.05)
+        if not shotOk(mob) then break end
+    end
+    press(Enum.KeyCode.E, false)
+
+    lastE = os.clock()
+    lastPos = nil
+    return true
+end
+
+local function castSkill4(mob)
+    local p = mobPart(mob)
+    if not p then return false end
+    camFocus = nil
+    aimPart = p
+    moveMouseCenter()
+    waitKite(mob, 0.12)
+    if not running or recovering then return false end
+    if not shotOk(mob) then return false end
+
+    tapKey(Enum.KeyCode.Four)
+    lastS4 = os.clock()
+    waitKite(mob, 0.25)
+
+    if running and not recovering and mobAlive(mob) then
+        moveMouseCenter()
+        local hold = math.clamp(num("hold4"), 0.05, 15)
+        press(Enum.KeyCode.E, true)
+        local t0 = os.clock()
+        while running and not recovering and mobAlive(mob) and os.clock() - t0 < hold do
+            kiteStep(mob)
+            task.wait(0.05)
+            if not shotOk(mob) then break end
+        end
+        press(Enum.KeyCode.E, false)
+        lastS4 = os.clock()
+    end
+
+    waitKite(mob, 0.3)
+    if running and SKILL1_ON then
+        tapKey(Enum.KeyCode.One)
+        waitKite(mob, 0.25)
+    end
+    lastPos = nil
+    return true
+end
+
+----------------------------------------------------------------
+-- LOOP UTAMA
+----------------------------------------------------------------
+local function mainStep()
+    local char, hum, root = getChar()
+    if not root then
+        releaseAll()
+        resetNav()
+        curTarget = nil
+        goFarm = false
+        setHighlight(nil)
+
+        local c0 = lp.Character
+        local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
+        if h0 and h0.Health <= 0 then deadFlag = true end
+        if deadFlag and RESPAWN_ON then
+            respawnTp = true
+            local btn, ready = findRespawn()
+            if btn and ready then
+                if os.clock() - lastRespClick > 2 then
+                    respClicks += 1
+                    setStatus("klik tombol Respawn")
+                    clickGui(btn, respClicks % 2 == 0)
+                    lastRespClick = os.clock()
+                else
+                    setStatus("menunggu respawn...")
+                end
+            elseif btn then
+                setStatus("mati: menunggu tombol Respawn aktif")
+            else
+                setStatus("mati: menunggu respawn...")
+            end
+        else
+            setStatus("menunggu karakter...")
+        end
+        return
+    end
+
+    -- v39: selama jalan bawah tanah, bot tidak melakukan apa pun (tidak menyerang / cek tersangkut)
+    if UG.active then
+        camFocus, aimPart = nil, nil
+        return
+    end
+
+    if os.clock() - charAddedT < 1.5 then return end
+
+    -- setelah respawn, tunggu sekitar & zona aman kosong, baru jalan bawah tanah ke zona aman
+    if respawnTp and RESPAWN_ON then
+        camFocus, aimPart = nil, nil
+        releaseMove()
+        local near = playersNear(root.Position, num("nearr"))
+        if near then
+            setStatus("respawn: tunggu " .. near.Name .. " pergi dari sekitar")
+            return
+        end
+        local nearSafe = playersNear(SAFE_POS, num("safer"))
+        if nearSafe then
+            setStatus("respawn: tunggu " .. nearSafe.Name .. " pergi dari zona aman")
+            return
+        end
+        local started = UG.go(SAFE_POS + Vector3.new(0, 5, 0), {
+            status = "respawn: jalan bawah tanah ke zona aman",
+            waitClear = function() return playersNear(SAFE_POS, num("safer")) end,
+            onDone = function()
+                scheduleQ() -- klik Q hanya setelah: mati -> respawn -> tiba di zona aman
+                resetNav()
+                resetEsc()
+                if GOFARM_ON then
+                    goFarm, goFarmT = true, os.clock()
+                    patrolIdx = nearestFarmIdx(SAFE_POS)
+                end
+                setStatus("respawn: tiba di zona aman")
+            end,
+        })
+        if started then respawnTp = false end
+        return
+    end
+
+    -- klik "1" SEKALI per karakter
+    if skill1Char ~= char then
+        releaseFocus()
+        releaseMove()
+        if SKILL1_ON then
+            setStatus("klik 1 (aktifkan skill)")
+            tapKey(Enum.KeyCode.One)
+            skill1Char = char
+            task.wait(0.4)
+        else
+            skill1Char = char
+        end
+        return
+    end
+
+    -- lepas tersangkut
+    if escapeStep(hum, root) then return end
+
+    -- pemulihan HP
+    if lowHp() then recovering = true end
+    if recovering then
+        if not curHp or curHp >= okTarget() then
+            recovering = false
+            resetNav()
+            if GOFARM_ON then
+                goFarm, goFarmT = true, os.clock()
+                curTarget = nil
+                setHighlight(nil)
+                camFocus, aimPart = nil, nil
+                patrolIdx = nearestFarmIdx(root.Position)
+            end
+        else
+            goFarm = false
+            camFocus, aimPart = nil, nil
+            setStatus("HP rendah, pulih di titik aman")
+            if flatDist(root.Position, SAFE_POS) > 6 then
+                pcall(function()
+                    if hum.FloorMaterial ~= Enum.Material.Air then
+                        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                    end
+                    hum.Jump = true
+                end)
+                jumpUntil = os.clock() + 1.0
+                stepToward(hum, root, SAFE_POS)
+            else
+                releaseMove()
+            end
+            return
+        end
+    end
+
+    -- (tidak ada mode kabur lurus: applyZone memutari Barrel Champion sambil tetap menuju tujuan)
+
+    -- menuju titik farm terdekat setelah pulih / respawn (belum memilih target)
+    if goFarm then
+        local fp = FARM_POINTS[patrolIdx]
+        if flatDist(fp, root.Position) < 12 or os.clock() - goFarmT > GOFARM_TIMEOUT then
+            goFarm = false
+            resetNav()
+            releaseMove()
+            camFocus, aimPart = nil, nil
+            cache.t = 0
+            scan(0)
+            setStatus("tiba di titik farm, mendeteksi monster...")
+            task.wait(0.5)
+            return
+        end
+        camFocus, aimPart = nil, nil
+        stepToward(hum, root, fp)
+        setStatus("pulih: menuju titik farm " .. patrolIdx .. (routeActive and " (memutar zona larangan)" or ""))
+        return
+    end
+
+    local mob = pickTarget(root)
+    if mob then
+        hys.seenT = os.clock()
+        local p = mobPart(mob)
+        if not p then ignoreMob(mob, 25) return end
+        local d = flatDist(p.Position, root.Position)
+        camFocus = p
+
+        -- sedang menuju posisi tembak yang tidak terhalang
+        if losSpot then
+            if os.clock() > losSpotUntil or flatDist(losSpot, root.Position) < 4 then
+                losSpot = nil
+            else
+                aimPart = nil
+                setStatus("pindah ke posisi tembak")
+                stepToward(hum, root, losSpot, true)
+                return
+            end
+        end
+
+        -- v41: histeresis jarak: sekali mendekat, lanjut sampai kmax-4
+        local kmaxNow = num("kmax")
+        local far = d > kmaxNow or (hys.appr and d > math.max(kmaxNow - 4, num("kmin") + 1))
+        hys.appr = far
+        if far then
+            aimPart = nil
+            approachT = approachT or os.clock()
+            if os.clock() - approachT > 25 then
+                ignoreMob(mob, 25)
+                approachT = nil
+                resetNav()
+                return
+            end
+            stepToward(hum, root, p.Position, true)
+            setStatus(string.format("mendekat (%.0f)%s", d, routeActive and " memutar zona larangan" or ""))
+        else
+            approachT = nil
+            if mpLow then
+                aimPart = p
+                setStatus("MP pulih, tunggu...")
+                kiteStep(mob)
+            else
+                -- deteksi halangan: skill tidak akan kena bila ada tembok/objek di antara
+                if not hasClearShot(root, p) then
+                    aimPart = nil
+                    releaseMove()
+                    local now = os.clock()
+                    losBlockedT = losBlockedT or now
+                    if now - losBlockedT > 15 then
+                        ignoreMob(mob, 25)
+                        return
+                    end
+                    if now >= losNextSearch then
+                        local spot = findShotSpot(root, p)
+                        if spot then
+                            losSpot, losSpotUntil = spot, now + 6
+                            setStatus("terhalang, pindah posisi tembak")
+                        else
+                            losNextSearch = now + 1
+                            setStatus("terhalang, belum ada posisi tembak")
+                        end
+                    else
+                        setStatus("terhalang, mencari posisi...")
+                    end
+                    return
+                end
+                losBlockedT = nil
+
+                aimPart = p
+                local nowT = os.clock()
+                local casted = false
+                if SKILL4_ON and nowT - lastS4 >= num("cd4") then
+                    setStatus("skill 4: tahan E")
+                    castSkill4(mob)
+                    casted = true
+                elseif SKILL1_ON then
+                    local wait_ = num("eint") - (nowT - lastE)
+                    if wait_ > 0 then
+                        setStatus(string.format("klik E lagi %.1f dtk", wait_))
+                    else
+                        setStatus("klik E (skill 1)")
+                        local h = mob:FindFirstChildOfClass("Humanoid")
+                        if h and lastEHp then
+                            if h.Health >= lastEHp - 0.5 then
+                                castFails += 1
+                                if castFails >= 4 then ignoreMob(mob, 25) return end
+                            else
+                                castFails = 0
+                            end
+                        end
+                        lastEHp = h and h.Health or nil
+                        castE(mob)
+                        casted = true
+                    end
+                elseif SKILL4_ON then
+                    setStatus(string.format("skill 4 cooldown %.0f dtk", num("cd4") - (nowT - lastS4)))
+                else
+                    setStatus("semua skill OFF")
+                end
+
+                if not casted then kiteStep(mob) end
+            end
+        end
+        return
+    end
+
+    -- tidak ada target: patroli (lewati titik yang dijaga champion / terlalu lama tak tercapai)
+    camFocus, aimPart = nil, nil
+    -- v41: target baru saja hilang -> tunggu sebentar (bisa hanya sesaat hilang dari scan), jangan langsung patroli
+    if os.clock() - hys.seenT < 1.5 then
+        releaseMove()
+        setStatus("target hilang, menunggu sebentar...")
+        return
+    end
+    local fp = FARM_POINTS[patrolIdx]
+    local skip = flatDist(fp, root.Position) < 12 or os.clock() - patrolT > 35 or champNear(fp)
+    if skip then
+        for _ = 1, #FARM_POINTS do
+            patrolIdx = patrolIdx % #FARM_POINTS + 1
+            fp = FARM_POINTS[patrolIdx]
+            if not champNear(fp) then break end
+        end
+        patrolT = os.clock()
+        resetNav()
+    end
+    stepToward(hum, root, fp)
+    local note = routeActive and " (memutar zona larangan)" or ""
+    if threatened(root) then
+        setStatus("champion dekat: memutari sambil patroli titik " .. patrolIdx .. note)
+    else
+        setStatus("patroli titik " .. patrolIdx .. note)
+    end
+end
+
+task.spawn(function()
+    while true do
+        if gui and not gui.Parent then break end
+        task.wait(0.05)
+        if running then
+            local ok, err = pcall(mainStep)
+            if not ok then
+                warn("[MonsterHunt] " .. tostring(err))
+                releaseAll()
+                releaseOne()
+                task.wait(0.5)
+            end
+        end
+    end
+    releaseAll()
+    releaseOne()
+end)
+
+----------------------------------------------------------------
+-- RESPAWN
+----------------------------------------------------------------
+table.insert(conns, lp.CharacterAdded:Connect(function(newChar)
+    charAddedT = os.clock()
+    hookChar(newChar)
+    respawnTp = RESPAWN_ON and (respawnTp or deadFlag)
+    deadFlag = false
+    qDueT = nil
+    releaseAll()
+    releaseOne()
+    resetNav()
+    resetEsc()
+    curTarget = nil
+    recovering = false
+    goFarm = false
+    castFails, approachT = 0, nil
+    setHighlight(nil)
+    table.clear(held)
+end))
+
+----------------------------------------------------------------
+-- GUI (dibungkus fungsi agar punya jatah local sendiri)
+----------------------------------------------------------------
+local function buildGui()
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+gui = Instance.new("ScreenGui")
+gui.Name = "PatchHoundBot"
+gui.ResetOnSpawn = false
+pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not gui.Parent then gui.Parent = lp:WaitForChild("PlayerGui") end
+
+local HEADER_H = 80
+local BODY_H = 330
+
+local frame = mk("Frame", {
+    Size = UDim2.new(0, 250, 0, HEADER_H + BODY_H + 6), Position = UDim2.new(0, 20, 0, 80),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 30), BorderSizePixel = 0, Active = true,
+    ClipsDescendants = true,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+
+local title = mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = Color3.fromRGB(45, 45, 55), BorderSizePixel = 0,
+    Text = "  Monster Hunt v41", TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+}, frame)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, title)
+
+do
+    local dragging, dragStart, startPos
+    table.insert(conns, title.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, i.Position, frame.Position
+        end
+    end))
+    table.insert(conns, UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    table.insert(conns, UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+local body = mk("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 0, BODY_H), Position = UDim2.new(0, 0, 0, HEADER_H),
+    BackgroundTransparency = 1, BorderSizePixel = 0,
+    ScrollBarThickness = 5, ScrollBarImageColor3 = Color3.fromRGB(120, 120, 140),
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    CanvasSize = UDim2.new(0, 0, 0, 600),
+}, frame)
+
+local function label(y, txt, parent)
+    return mk("TextLabel", {
+        Size = UDim2.new(1, -18, 0, 16), Position = UDim2.new(0, 6, 0, y), BackgroundTransparency = 1,
+        Text = txt, TextColor3 = Color3.fromRGB(220, 220, 220), Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, parent or body)
+end
+
+local function button(y, txt, x, w, color, parent)
+    return mk("TextButton", {
+        Size = UDim2.new(0, w, 0, 24), Position = UDim2.new(0, x, 0, y),
+        BackgroundColor3 = color or Color3.fromRGB(60, 60, 75), BorderSizePixel = 0,
+        Text = txt, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 12,
+    }, parent or body)
+end
+
+local startBtn = button(30, "START", 6, 238, Color3.fromRGB(40, 150, 70), frame)
+statusLabel = label(58, "Status: berhenti", frame)
+statusLabel.Size = UDim2.new(1, -12, 0, 16)
+
+hpLabel = label(2, "HP -")
+mpLabel = label(18, "MP -")
+posLabel = label(34, "Pos -")
+
+startBtn.MouseButton1Click:Connect(function()
+    running = not running
+    session += 1
+    releaseFocus()
+    if running then
+        startBtn.Text = "STOP"
+        startBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+        recovering = false
+        goFarm = false
+        skill1Char = nil
+        deadFlag, respawnTp = false, false
+        qDueT = nil
+        lastE = -1e9
+        lastS4 = -1e9
+        lastForceTp = -1e9
+        losSpot, losBlockedT, losNextSearch = nil, nil, 0
+        patrolT = os.clock()
+        resetNav()
+        resetEsc()
+        castFails, approachT, lastEHp = 0, nil, nil
+        setStatus("berjalan")
+    else
+        startBtn.Text = "START"
+        startBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 70)
+        qDueT = nil
+        releaseAll()
+        releaseOne()
+        setHighlight(nil)
+        curTarget = nil
+        goFarm = false
+        setStatus("berhenti")
+    end
+end)
+
+local ty = 54
+
+for _, t in ipairs(TARGETS) do
+    local b = button(ty, "", 6, 232)
+    local function refresh()
+        b.Text = (t.on and "[ON]  " or "[OFF] ") .. t.name
+        b.BackgroundColor3 = t.on and Color3.fromRGB(50, 90, 140) or Color3.fromRGB(70, 70, 80)
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function()
+        t.on = not t.on
+        cache.t = 0
+        curTarget = nil
+        refresh()
+    end)
+    ty += 27
+end
+
+local function toggleBtn(text, get, set)
+    local b = button(ty, "", 6, 232)
+    local function refresh()
+        local on = get()
+        b.Text = (on and "[ON]  " or "[OFF] ") .. text
+        b.BackgroundColor3 = on and Color3.fromRGB(50, 90, 140) or Color3.fromRGB(70, 70, 80)
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function()
+        set(not get())
+        cache.t = 0
+        refresh()
+    end)
+    ty += 27
+    return b
+end
+
+toggleBtn("Hindari Barrel Champion", function() return AVOID_ON end, function(v) AVOID_ON = v end)
+toggleBtn("Lepas tersangkut", function() return ESC_ON end, function(v) ESC_ON = v resetEsc() end)
+toggleBtn("Bawah tanah darurat (lv.5)", function() return ESC_TP end, function(v) ESC_TP = v end)
+toggleBtn("Bawah tanah HP kritis", function() return FORCE_TP_ON end, function(v) FORCE_TP_ON = v end)
+toggleBtn("Ke titik farm setelah pulih", function() return GOFARM_ON end, function(v)
+    GOFARM_ON = v
+    if not v then goFarm = false end
+end)
+toggleBtn("Auto Respawn + tunggu player", function() return RESPAWN_ON end, function(v)
+    RESPAWN_ON = v
+    if not v then respawnTp = false end
+end)
+toggleBtn("Klik Q setelah respawn", function() return QKEY_ON end, function(v)
+    QKEY_ON = v
+    if not v then qDueT = nil end
+end)
+toggleBtn("Skill 1 (spam E)", function() return SKILL1_ON end, function(v)
+    SKILL1_ON = v
+    if v then skill1Char = nil end
+end)
+toggleBtn("Skill 4 (tahan E)", function() return SKILL4_ON end, function(v) SKILL4_ON = v end)
+toggleBtn("Cari posisi tembak (halangan)", function() return LOS_ON end, function(v)
+    LOS_ON = v
+    losSpot, losBlockedT = nil, nil
+end)
+toggleBtn("Halangan ketat (non-solid)", function() return STRICT_ON end, function(v)
+    STRICT_ON = v
+    losChk.m = nil
+end)
+
+-- v36: jangkauan target dari titik pusat 1 & 2 + dinding merah
+toggleBtn("Batasi target ke titik pusat", function() return ZONE.on end, function(v)
+    ZONE.on = v
+    curTarget = nil
+    setHighlight(nil)
+end)
+toggleBtn("Tampilkan dinding merah", function() return ZONE.wall end, function(v)
+    ZONE.wall = v
+    ZONE.redraw()
+end)
+-- v40: scan monster dalam zona (hijau = target, kuning = jangan didekati)
+toggleBtn("Scan zona: hijau/kuning", function() return SCAN.on end, function(v)
+    SCAN.on = v
+    if v then
+        SCAN.last, SCAN.key = 0, ""
+    else
+        SCAN.clear()
+    end
+end)
+
+local setBtn, delBtn = {}, {}
+local function pointText(i)
+    local c = ZONE.c[i]
+    if c then
+        return string.format("P%d: %d,%d", i, math.floor(c.X + 0.5), math.floor(c.Z + 0.5))
+    end
+    return "Pusat " .. i .. ": -"
+end
+for i = 1, 2 do
+    local x = (i == 1) and 6 or 126
+    setBtn[i] = button(ty, pointText(i), x, 112, Color3.fromRGB(150, 60, 60))
+    delBtn[i] = button(ty + 28, "Hapus P" .. i, x, 112, Color3.fromRGB(90, 60, 60))
+    setBtn[i].MouseButton1Click:Connect(function()
+        if ZONE.set(i) then
+            setBtn[i].Text = pointText(i)
+            curTarget = nil
+            setHighlight(nil)
+        end
+    end)
+    delBtn[i].MouseButton1Click:Connect(function()
+        ZONE.remove(i)
+        setBtn[i].Text = pointText(i)
+        curTarget = nil
+        setHighlight(nil)
+    end)
+end
+ty += 56
+
+local clrBtn = button(ty, "Hapus semua titik", 6, 232, Color3.fromRGB(120, 50, 50))
+clrBtn.MouseButton1Click:Connect(function()
+    ZONE.remove(nil)
+    setBtn[1].Text, setBtn[2].Text = pointText(1), pointText(2)
+    curTarget = nil
+    setHighlight(nil)
+end)
+ty += 30
+
+local modeBtn = button(ty, "Input: VIM", 6, 112)
+modeBtn.MouseButton1Click:Connect(function()
+    releaseAll()
+    mode = mode % 3 + 1
+    modeBtn.Text = "Input: " .. MODE_NAMES[mode]
+end)
+local srcBtn = button(ty, "HP: AUTO", 126, 112)
+srcBtn.MouseButton1Click:Connect(function()
+    hpSrc = hpSrc % 4 + 1
+    resetGuiScan()
+    srcBtn.Text = "HP: " .. SRC_NAMES[hpSrc]
+end)
+ty += 30
+
+local FIELDS = {
+    { "eint", "Jeda klik E (dtk)" }, { "ehold", "Tahan E (dtk)" },
+    { "esc", "Lepas tersangkut (dtk)" }, { "hold4", "Tahan E skill 4 (dtk)" },
+    { "cd4", "Cooldown skill 4 (dtk)" }, { "range", "Jarak cari" },
+    { "kmin", "Jarak min" }, { "kmax", "Jarak maks" },
+    { "avoid", "Jarak hindari" }, { "wall", "Jarak tembok" },
+    { "hplow", "HP rendah" }, { "hpok", "HP pulih" },
+    { "mpstop", "MP stop" }, { "mpfull", "MP lanjut" },
+    { "maxy", "Y maks" }, { "tall", "Tinggi maks" },
+    { "hpforce", "HP paksa ke aman" }, { "safer", "R. cek player" },
+    { "ban", "R. larang" }, { "nearr", "R. cek sekitar" },
+    { "qdelay", "Jeda Q (dtk)" }, { "shotw", "Lebar tembak" },
+    { "zrad", "R. jangkauan titik pusat" },
+    { "ugdepth", "Kedalaman bawah tanah" }, { "ugspeed", "Kecepatan bawah tanah" },
+    { "scanint", "Interval scan (dtk)" },
+}
+for i, f in ipairs(FIELDS) do
+    local col = (i - 1) % 2
+    local x = 6 + col * 118
+    mk("TextLabel", {
+        Size = UDim2.new(0, 116, 0, 13), Position = UDim2.new(0, x, 0, ty), BackgroundTransparency = 1,
+        Text = f[2], TextColor3 = Color3.fromRGB(180, 180, 190), Font = Enum.Font.Gotham, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, body)
+    local tb = mk("TextBox", {
+        Size = UDim2.new(0, 110, 0, 20), Position = UDim2.new(0, x, 0, ty + 13),
+        BackgroundColor3 = Color3.fromRGB(40, 40, 50), BorderSizePixel = 0,
+        Text = tostring(DEFAULTS[f[1]]), TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.Gotham, TextSize = 12, ClearTextOnFocus = false,
+    }, body)
+    boxes[f[1]] = tb
+    if col == 1 then ty += 36 end
+end
+if #FIELDS % 2 == 1 then ty += 36 end
+body.CanvasSize = UDim2.new(0, 0, 0, ty + 8)
+
+-- v36: gambar ulang dinding bila radius diubah
+boxes.zrad.FocusLost:Connect(function() ZONE.redraw() end)
+
+setStatus("berhenti")
+
+local closeBtn = mk("TextButton", {
+    Size = UDim2.new(0, 22, 0, 20), Position = UDim2.new(1, -26, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(190, 50, 50), BorderSizePixel = 0,
+    Text = "X", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 12,
+}, frame)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, closeBtn)
+local minBtn = mk("TextButton", {
+    Size = UDim2.new(0, 22, 0, 20), Position = UDim2.new(1, -52, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 110), BorderSizePixel = 0,
+    Text = "-", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14,
+}, frame)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, minBtn)
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    frame.Size = minimized and UDim2.new(0, 250, 0, HEADER_H) or UDim2.new(0, 250, 0, HEADER_H + BODY_H + 6)
+    minBtn.Text = minimized and "+" or "-"
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    running = false
+    session += 1
+    qDueT = nil
+    releaseAll()
+    releaseOne()
+    setHighlight(nil)
+    ZONE.clear()
+    SCAN.clear()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() RunService:UnbindFromRenderStep("PHCamLock") end)
+    gui:Destroy()
+end)
+end -- akhir buildGui
+buildGui()
